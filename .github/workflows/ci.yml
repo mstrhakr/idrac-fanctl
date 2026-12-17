@@ -35,3 +35,16 @@ jobs:
         with:
           persist-credentials: false
       - run: make check-container
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [go, container]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require all checks to pass
+        env:
+          GO_RESULT: ${{ needs.go.result }}
+          CONTAINER_RESULT: ${{ needs.container.result }}
+        run: test "$GO_RESULT" = success && test "$CONTAINER_RESULT" = success

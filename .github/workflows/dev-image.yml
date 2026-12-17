@@ -1,0 +1,135 @@
+name: Dev image
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: dev-image
+  cancel-in-progress: false
+
+jobs:
+  source:
+    if: >-
+      vars.PUBLISH_CONTAINER == 'true' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      publish: ${{ steps.source.outputs.publish }}
+    steps:
+      - id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+        run: |
+          set -euo pipefail
+          test "$WORKFLOW_PATH" = .github/workflows/ci.yml
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          current="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          if [[ "$SHA" = "$current" ]]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: source
+    if: needs.source.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - name: Build and verify image
+        env:
+          SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" -t idrac-fanctl:dev-build .
+          docker run --rm --entrypoint ipmitool idrac-fanctl:dev-build -V
+          if docker run --rm -e IDRAC_HOST=invalid idrac-fanctl:dev-build > smoke.log 2>&1; then
+            echo "Expected missing credentials to fail" >&2
+            exit 1
+          fi
+          grep -F 'IDRAC_USERNAME and IDRAC_PASSWORD are required in network mode' smoke.log
+          docker save -o "$RUNNER_TEMP/image.tar" idrac-fanctl:dev-build
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: dev-image-${{ needs.source.outputs.sha }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 7
+
+  publish:
+    needs: [source, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: development
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: dev-image-${{ needs.source.outputs.sha }}
+          path: image
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish SHA and dev tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$SHA" =~ ^[a-f0-9]{40}$ ]]
+          current="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [[ "$current" != "$SHA" ]]; then
+            echo "Main changed after validation; not publishing stale image."
+            exit 0
+          fi
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load -i image/image.tar
+          if docker manifest inspect --verbose "$image:sha-$SHA" > manifest.json 2> manifest-error.txt; then
+            expected="$(docker image inspect idrac-fanctl:dev-build --format '{{.Id}}')"
+            actual="$(jq -r '.SchemaV2Manifest.config.digest' manifest.json)"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "The immutable SHA tag already points to a different image." >&2
+              exit 1
+            fi
+          else
+            if ! grep -Eqi 'manifest unknown|no such manifest|name unknown|not found' manifest-error.txt; then
+              owner="${GITHUB_REPOSITORY%%/*}"
+              package="${GITHUB_REPOSITORY##*/}"
+              status="$(gh api --include "users/$owner/packages/container/${package,,}" 2>/dev/null | head -n 1 || true)"
+              if [[ ! "$status" =~ 404 ]]; then cat manifest-error.txt >&2; exit 1; fi
+            fi
+            docker tag idrac-fanctl:dev-build "$image:sha-$SHA"
+            docker push "$image:sha-$SHA"
+          fi
+          current="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [[ "$current" = "$SHA" ]]; then
+            docker tag idrac-fanctl:dev-build "$image:dev"
+            docker push "$image:dev"
+            echo "Published \`$image:dev\` and \`$image:sha-$SHA\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Main changed; leaving the dev alias untouched."
+          fi

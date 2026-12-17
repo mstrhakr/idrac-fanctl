@@ -21,11 +21,15 @@ account and IPMI over LAN enabled.
 
 ## Run
 
-Build locally; no image has been published by this repository yet:
+To build locally:
 
 ```sh
 docker build -t idrac-fanctl:local .
 ```
+
+Development images are published as `ghcr.io/mstrhakr/idrac-fanctl:dev`
+after successful main-branch CI. The `sha-<full commit SHA>` tag identifies
+the corresponding source revision. Dev images are not stable releases.
 
 For local IPMI, ensure the host has an IPMI device and start in read-only
 monitoring mode:
@@ -115,6 +119,11 @@ make check-container  # container build
 Go tests do not require iDRAC hardware. Hardware validation is still necessary
 before relying on fan control. The runtime image installs `ipmitool`; it
 does not include `nvidia-smi` or GPU drivers.
+
+The GitHub setup script is adapted from the Go template. Preview changes with
+`node scripts/setup-github.mjs --repo mstrhakr/idrac-fanctl`; applying it requires
+repository admin access. Dev publishing is controlled by the `PUBLISH_CONTAINER`
+Actions variable. Normal releases are not configured.
 
 ## License
 
