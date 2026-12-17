@@ -42,6 +42,7 @@ jobs:
       issues: write
     outputs:
       tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
       created: ${{ steps.release.outputs.release_created }}
       pr: ${{ steps.release.outputs.pr }}
     steps:
@@ -77,7 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       sha: ${{ steps.input.outputs.revision }}
@@ -98,9 +99,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'normal' }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag }}
-          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.revision || github.sha }}
-          REQUIRE_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.channel == 'normal' }}
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.revision || needs.release-please.outputs.sha }}
+          REQUIRE_DRAFT: ${{ github.event_name != 'workflow_dispatch' || inputs.channel == 'normal' }}
         run: node scripts/prepare-release.mjs
+      - name: Verify automatic build provenance
+        if: github.event_name == 'push'
+        env:
+          SHA: ${{ steps.input.outputs.revision }}
+        run: |
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            echo "Release source differs from workflow revision; refusing misleading build provenance." >&2
+            exit 1
+          fi
       - name: Validate retry artifact source
         id: retry
         env:
@@ -115,7 +125,7 @@ jobs:
             [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]]
             gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" \
               | jq -e --arg sha "$SHA" \
-                  '.path == ".github/workflows/releases.yml" and .head_sha == $sha and .status == "completed" and (.conclusion == "failure" or .conclusion == "success")' >/dev/null
+                  '.path == ".github/workflows/releases.yml" and .head_sha == $sha and .status == "completed" and (.conclusion == "failure" or .conclusion == "success" or .conclusion == "cancelled" or .conclusion == "timed_out")' >/dev/null
             echo "build_run=$BUILD_RUN" >> "$GITHUB_OUTPUT"
           elif [[ -n "$BUILD_RUN" ]]; then
             echo "A build run may only be supplied for a stable draft retry." >&2
@@ -249,10 +259,22 @@ jobs:
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        if: needs.prepare.outputs.build_run == ''
         with:
           subject-name: ${{ steps.image.outputs.image }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
+      - name: Verify original build provenance
+        if: needs.prepare.outputs.build_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/releases.yml" \
+            --source-digest "$SHA" --deny-self-hosted-runners
       - name: Publish GitHub release and channel alias
         env:
           GH_TOKEN: ${{ github.token }}
@@ -277,6 +299,10 @@ jobs:
           fi
           git fetch --tags origin
           if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+              echo "Create the verified tag at $SHA before retrying an older revision." >&2
+              exit 1
+            fi
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
               -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
             git fetch --tags origin
