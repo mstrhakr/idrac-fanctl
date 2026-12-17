@@ -30,6 +30,8 @@ docker build -t idrac-fanctl:local .
 Development images are published as `ghcr.io/mstrhakr/idrac-fanctl:dev`
 after successful main-branch CI. The `sha-<full commit SHA>` tag identifies
 the corresponding source revision. Dev images are not stable releases.
+SHA tags are immutable: rerunning CI for the same commit can fail to publish
+if rebuilding produces a different image. A new commit produces a new SHA tag.
 
 For local IPMI, ensure the host has an IPMI device and start in read-only
 monitoring mode:
