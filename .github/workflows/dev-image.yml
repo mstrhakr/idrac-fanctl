@@ -85,6 +85,10 @@ jobs:
       contents: read
       packages: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
         with:
           name: dev-image-${{ needs.source.outputs.sha }}
@@ -110,7 +114,7 @@ jobs:
           docker load -i image/image.tar
           if docker manifest inspect --verbose "$image:sha-$SHA" > manifest.json 2> manifest-error.txt; then
             expected="$(docker image inspect idrac-fanctl:dev-build --format '{{.Id}}')"
-            actual="$(jq -r '.SchemaV2Manifest.config.digest' manifest.json)"
+            actual="$(jq -erf scripts/image-config-digest.jq manifest.json)"
             if [[ "$actual" != "$expected" ]]; then
               echo "The immutable SHA tag already points to a different image." >&2
               exit 1

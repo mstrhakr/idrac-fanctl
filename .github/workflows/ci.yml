@@ -26,6 +26,7 @@ jobs:
           go-version-file: go.mod
           cache: false
       - run: make check
+      - run: bash scripts/test-image-config-digest.sh
 
   container:
     runs-on: ubuntu-latest
