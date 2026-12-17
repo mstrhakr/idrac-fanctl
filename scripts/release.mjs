@@ -22,3 +22,10 @@ export function assertNewRelease(channel, tag, releases) {
     }
   }
 }
+
+export function assertRetryDraft(tag, revision, releases) {
+  const drafts = releases.filter(release => release.draft && release.tag_name === tag);
+  if (drafts.length !== 1 || drafts[0].target_commitish !== revision) {
+    throw new Error('Stable retry requires an existing draft for the exact revision');
+  }
+}
