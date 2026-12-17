@@ -4,4 +4,5 @@
 .env.*
 !.env.example
 bin
+node_modules
 controller-settings.json

@@ -27,6 +27,11 @@ jobs:
           cache: false
       - run: make check
       - run: bash scripts/test-image-config-digest.sh
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - run: node --test scripts/release.test.mjs
 
   container:
     runs-on: ubuntu-latest

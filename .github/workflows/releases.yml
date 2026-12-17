@@ -1,0 +1,245 @@
+name: Releases (opt-in)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Prerelease channel
+        type: choice
+        options: [beta, rc]
+        required: true
+      tag:
+        description: Exact prerelease tag, e.g. v0.1.0-rc.1
+        type: string
+        required: true
+      revision:
+        description: Full commit SHA from main history
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: release-coordination
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    if: >-
+      github.event_name == 'push' && vars.RELEASES_ENABLED == 'true' &&
+      vars.RELEASE_APPROVAL_CONFIGURED == 'true' && vars.PUBLISH_CONTAINER == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      tag: ${{ steps.release.outputs.tag_name }}
+      created: ${{ steps.release.outputs.release_created }}
+      pr: ${{ steps.release.outputs.pr }}
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7
+        id: release
+
+  validate-bot-pr:
+    needs: release-please
+    if: needs.release-please.outputs.pr != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_PR: ${{ needs.release-please.outputs.pr }}
+        run: |
+          set -euo pipefail
+          branch="$(node -e 'const pr=JSON.parse(process.env.RELEASE_PR); if(pr.baseBranchName!=="main"||!/^release-please--branches--main/.test(pr.headBranchName)) throw new Error("Unexpected release PR"); console.log(pr.headBranchName)')"
+          gh workflow run ci.yml --ref "$branch"
+
+  prepare:
+    needs: release-please
+    if: >-
+      always() && vars.RELEASES_ENABLED == 'true' &&
+      vars.RELEASE_APPROVAL_CONFIGURED == 'true' && vars.PUBLISH_CONTAINER == 'true' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || needs.release-please.outputs.created == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.input.outputs.revision }}
+      tag: ${{ steps.input.outputs.tag }}
+      channel: ${{ steps.input.outputs.channel }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - run: npm ci --ignore-scripts
+      - id: input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'normal' }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag }}
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.revision || github.sha }}
+        run: node scripts/prepare-release.mjs
+      - name: Verify existing tag
+        env:
+          TAG: ${{ steps.input.outputs.tag }}
+          SHA: ${{ steps.input.outputs.revision }}
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
+          fi
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          persist-credentials: false
+          path: source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: release-tools
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: source/go.mod
+          cache: false
+      - run: make -C source check
+      - run: cd release-tools && bash scripts/test-image-config-digest.sh
+      - name: Build and verify image
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$SHA" \
+            --label "org.opencontainers.image.version=$TAG" -t idrac-fanctl:release-build source
+          docker run --rm --entrypoint ipmitool idrac-fanctl:release-build -V
+          if docker run --rm -e IDRAC_HOST=invalid idrac-fanctl:release-build > smoke.log 2>&1; then
+            echo "Expected missing credentials to fail" >&2
+            exit 1
+          fi
+          grep -F 'IDRAC_USERNAME and IDRAC_PASSWORD are required in network mode' smoke.log
+          docker save -o "$RUNNER_TEMP/image.tar" idrac-fanctl:release-build
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: release-image-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}/image.tar
+          retention-days: 7
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ needs.prepare.outputs.channel == 'normal' && 'release' || 'prerelease' }}
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          name: release-image-${{ needs.prepare.outputs.tag }}
+          path: image
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish immutable image
+        id: image
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker load -i image/image.tar
+          if docker manifest inspect --verbose "$image:$TAG" > manifest.json 2> manifest-error.txt; then
+            expected="$(docker image inspect idrac-fanctl:release-build --format '{{.Id}}')"
+            actual="$(jq -erf scripts/image-config-digest.jq manifest.json)"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "The immutable version tag already points to a different image." >&2
+              exit 1
+            fi
+          else
+            if ! grep -Eqi 'manifest unknown|no such manifest|name unknown|not found' manifest-error.txt; then
+              cat manifest-error.txt >&2
+              exit 1
+            fi
+            docker tag idrac-fanctl:release-build "$image:$TAG"
+            docker push "$image:$TAG"
+          fi
+          digest="$(docker buildx imagetools inspect "$image:$TAG" --format '{{.Manifest.Digest}}')"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        with:
+          subject-name: ${{ steps.image.outputs.image }}
+          subject-digest: ${{ steps.image.outputs.digest }}
+          push-to-registry: true
+      - name: Publish GitHub release and channel alias
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          git fetch --tags origin
+          if git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" >/dev/null; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
+          fi
+          releases="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --slurp)"
+          # jq expands its own $tag variable.
+          # shellcheck disable=SC2016
+          exists="$(jq -r --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)] | length' <<< "$releases")"
+          if [[ "$exists" = 0 ]]; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --draft \
+              --notes "Container image: \`$IMAGE@$DIGEST\`. See the README for safety and configuration guidance."
+          fi
+          git fetch --tags origin
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
+          test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > release-notes.md
+          if ! grep -Fq "$IMAGE@$DIGEST" release-notes.md; then
+            printf "\nContainer image: \`%s@%s\`\n" "$IMAGE" "$DIGEST" >> release-notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          fi
+          alias="$CHANNEL"
+          prerelease=true
+          latest=false
+          if [[ "$CHANNEL" = normal ]]; then alias=latest; prerelease=false; latest=true; fi
+          docker buildx imagetools create --tag "$IMAGE:$alias" "$IMAGE@$DIGEST"
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease="$prerelease" --latest="$latest"
+          printf "Image: \`%s@%s\`\n" "$IMAGE" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
