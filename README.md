@@ -33,6 +33,8 @@ the corresponding source revision. Dev images are not stable releases.
 SHA tags are immutable: rerunning CI for the same commit can fail to publish
 if rebuilding produces a different image. A new commit produces a new SHA tag.
 
+If this project is useful, you can [sponsor its development](https://github.com/sponsors/mstrhakr).
+
 For local IPMI, ensure the host has an IPMI device and start in read-only
 monitoring mode:
 
@@ -116,6 +118,7 @@ Go 1.27.4 or newer, Make, and a C compiler for the race detector are needed:
 make check            # race-enabled tests, vet, format check, build
 make build            # bin/idrac-fanctl
 make check-container  # container build
+npm ci --ignore-scripts && node --test scripts/release.test.mjs
 ```
 
 Go tests do not require iDRAC hardware. Hardware validation is still necessary
@@ -125,7 +128,14 @@ does not include `nvidia-smi` or GPU drivers.
 The GitHub setup script is adapted from the Go template. Preview changes with
 `node scripts/setup-github.mjs --repo mstrhakr/idrac-fanctl`; applying it requires
 repository admin access. Dev publishing is controlled by the `PUBLISH_CONTAINER`
-Actions variable. Normal releases are not configured.
+Actions variable. Release automation also requires `RELEASES_ENABLED=true` and
+`RELEASE_APPROVAL_CONFIGURED=true`. Stable releases use Release Please pull
+requests and the approval-protected `release` environment. Beta and RC releases
+are manually dispatched with a main-history commit and use the `prerelease`
+environment. Releases publish a versioned container and provenance, not binary
+downloads. Version tags must not be overwritten; a different rebuild of an
+existing tag is rejected. Release Please creates a draft release before
+approval; publication of the stable image and release requires approval.
 
 ## License
 

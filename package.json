@@ -1,0 +1,8 @@
+{
+  "name": "idrac-fanctl-release-tools",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "semver": "7.8.6"
+  }
+}
