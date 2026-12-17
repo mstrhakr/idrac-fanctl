@@ -136,6 +136,9 @@ environment. Releases publish a versioned container and provenance, not binary
 downloads. Version tags must not be overwritten; a different rebuild of an
 existing tag is rejected. Release Please creates a draft release before
 approval; publication of the stable image and release requires approval.
+To retry a stable draft, manually dispatch the release workflow with channel
+`normal`, its exact tag, original full commit SHA, and the original release
+workflow run ID. The retry reuses and checks the original image artifact.
 
 ## License
 

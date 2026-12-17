@@ -113,7 +113,7 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker load -i image/image.tar
           if docker manifest inspect --verbose "$image:sha-$SHA" > manifest.json 2> manifest-error.txt; then
-            expected="$(docker image inspect idrac-fanctl:dev-build --format '{{.Id}}')"
+            expected="$(tar -xOf image/image.tar manifest.json | jq -erf scripts/image-archive-config-digest.jq)"
             actual="$(jq -erf scripts/image-config-digest.jq manifest.json)"
             if [[ "$actual" != "$expected" ]]; then
               echo "The immutable SHA tag already points to a different image." >&2

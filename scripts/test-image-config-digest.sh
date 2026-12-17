@@ -27,3 +27,15 @@ for manifest in \
     exit 1
   fi
 done
+
+for config in "blobs/sha256/${digest#sha256:}" "${digest#sha256:}.json"; do
+  actual="$(jq -erf scripts/image-archive-config-digest.jq <<< "[{\"Config\":\"$config\"}]")"
+  [[ "$actual" == "$digest" ]]
+done
+
+for archive in '[]' '[{}]' '[{"Config":"invalid"}]' '[{"Config":"a"},{"Config":"b"}]'; do
+  if jq -erf scripts/image-archive-config-digest.jq <<< "$archive" >/dev/null 2>&1; then
+    echo "Expected invalid archive manifest to fail: $archive" >&2
+    exit 1
+  fi
+done

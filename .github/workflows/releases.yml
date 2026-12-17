@@ -6,18 +6,22 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Prerelease channel
+        description: Prerelease channel or retry an existing stable draft
         type: choice
-        options: [beta, rc]
+        options: [beta, rc, normal]
         required: true
       tag:
-        description: Exact prerelease tag, e.g. v0.1.0-rc.1
+        description: Exact tag, e.g. v0.1.0-rc.1 or an existing draft's v0.1.0
         type: string
         required: true
       revision:
         description: Full commit SHA from main history
         type: string
         required: true
+      build_run:
+        description: Original release workflow run ID (required for stable retries)
+        type: string
+        required: false
 
 permissions: {}
 
@@ -38,6 +42,7 @@ jobs:
       issues: write
     outputs:
       tag: ${{ steps.release.outputs.tag_name }}
+      sha: ${{ steps.release.outputs.sha }}
       created: ${{ steps.release.outputs.release_created }}
       pr: ${{ steps.release.outputs.pr }}
     steps:
@@ -73,11 +78,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
+      contents: write
+      actions: read
     outputs:
       sha: ${{ steps.input.outputs.revision }}
       tag: ${{ steps.input.outputs.tag }}
       channel: ${{ steps.input.outputs.channel }}
+      build_run: ${{ steps.retry.outputs.build_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -92,8 +99,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHANNEL: ${{ github.event_name == 'workflow_dispatch' && inputs.channel || 'normal' }}
           RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || needs.release-please.outputs.tag }}
-          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.revision || github.sha }}
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.revision || needs.release-please.outputs.sha }}
+          REQUIRE_DRAFT: ${{ github.event_name != 'workflow_dispatch' || inputs.channel == 'normal' }}
         run: node scripts/prepare-release.mjs
+      - name: Verify automatic build provenance
+        if: github.event_name == 'push'
+        env:
+          SHA: ${{ steps.input.outputs.revision }}
+        run: |
+          if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+            echo "Release source differs from workflow revision; refusing misleading build provenance." >&2
+            exit 1
+          fi
+      - name: Validate retry artifact source
+        id: retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.input.outputs.channel }}
+          SHA: ${{ steps.input.outputs.revision }}
+          BUILD_RUN: ${{ inputs.build_run }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT" = workflow_dispatch && "$CHANNEL" = normal ]]; then
+            [[ "$BUILD_RUN" =~ ^[1-9][0-9]*$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN" \
+              | jq -e --arg sha "$SHA" \
+                  '.path == ".github/workflows/releases.yml" and .head_sha == $sha and .status == "completed" and (.conclusion == "failure" or .conclusion == "success" or .conclusion == "cancelled" or .conclusion == "timed_out")' >/dev/null
+            echo "build_run=$BUILD_RUN" >> "$GITHUB_OUTPUT"
+          elif [[ -n "$BUILD_RUN" ]]; then
+            echo "A build run may only be supplied for a stable draft retry." >&2
+            exit 1
+          fi
       - name: Verify existing tag
         env:
           TAG: ${{ steps.input.outputs.tag }}
@@ -110,6 +147,7 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -128,6 +166,7 @@ jobs:
       - run: make -C source check
       - run: cd release-tools && bash scripts/test-image-config-digest.sh
       - name: Build and verify image
+        if: needs.prepare.outputs.build_run == ''
         env:
           SHA: ${{ needs.prepare.outputs.sha }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -143,6 +182,24 @@ jobs:
           fi
           grep -F 'IDRAC_USERNAME and IDRAC_PASSWORD are required in network mode' smoke.log
           docker save -o "$RUNNER_TEMP/image.tar" idrac-fanctl:release-build
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        if: needs.prepare.outputs.build_run != ''
+        with:
+          name: release-image-${{ needs.prepare.outputs.tag }}
+          path: ${{ runner.temp }}
+          run-id: ${{ needs.prepare.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - name: Verify original image
+        if: needs.prepare.outputs.build_run != ''
+        env:
+          SHA: ${{ needs.prepare.outputs.sha }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          docker load -i "$RUNNER_TEMP/image.tar"
+          test "$(docker image inspect idrac-fanctl:release-build --format '{{index .Config.Labels "org.opencontainers.image.source"}}')" = "https://github.com/$GITHUB_REPOSITORY"
+          test "$(docker image inspect idrac-fanctl:release-build --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$SHA"
+          test "$(docker image inspect idrac-fanctl:release-build --format '{{index .Config.Labels "org.opencontainers.image.version"}}')" = "$TAG"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: release-image-${{ needs.prepare.outputs.tag }}
@@ -183,7 +240,7 @@ jobs:
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
           docker load -i image/image.tar
           if docker manifest inspect --verbose "$image:$TAG" > manifest.json 2> manifest-error.txt; then
-            expected="$(docker image inspect idrac-fanctl:release-build --format '{{.Id}}')"
+            expected="$(tar -xOf image/image.tar manifest.json | jq -erf scripts/image-archive-config-digest.jq)"
             actual="$(jq -erf scripts/image-config-digest.jq manifest.json)"
             if [[ "$actual" != "$expected" ]]; then
               echo "The immutable version tag already points to a different image." >&2
@@ -202,10 +259,22 @@ jobs:
           echo "image=$image" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a
+        if: needs.prepare.outputs.build_run == ''
         with:
           subject-name: ${{ steps.image.outputs.image }}
           subject-digest: ${{ steps.image.outputs.digest }}
           push-to-registry: true
+      - name: Verify original build provenance
+        if: needs.prepare.outputs.build_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          gh attestation verify "oci://$IMAGE@$DIGEST" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/releases.yml" \
+            --source-digest "$SHA" --deny-self-hosted-runners
       - name: Publish GitHub release and channel alias
         env:
           GH_TOKEN: ${{ github.token }}
@@ -229,6 +298,15 @@ jobs:
               --notes "Container image: \`$IMAGE@$DIGEST\`. See the README for safety and configuration guidance."
           fi
           git fetch --tags origin
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            if [[ "$SHA" != "$GITHUB_SHA" ]]; then
+              echo "Create the verified tag at $SHA before retrying an older revision." >&2
+              exit 1
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$TAG" -f "sha=$SHA" >/dev/null
+            git fetch --tags origin
+          fi
           test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$SHA"
           test "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > release-notes.md
