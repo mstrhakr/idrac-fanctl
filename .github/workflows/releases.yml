@@ -143,6 +143,7 @@ jobs:
 
   build:
     needs: prepare
+    if: always() && needs.prepare.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -208,6 +209,7 @@ jobs:
 
   publish:
     needs: [prepare, build]
+    if: always() && needs.prepare.result == 'success' && needs.build.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: ${{ needs.prepare.outputs.channel == 'normal' && 'release' || 'prerelease' }}
